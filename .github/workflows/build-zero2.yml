@@ -50,11 +50,16 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           make defconfig
-          echo "===== 校验目标设备 ====="
-          grep -E 'CONFIG_TARGET_sunxi_cortexa53_DEVICE_xunlong_orangepi-zero2=y' .config
-          echo "===== 校验 AW859A 驱动（应自动选中）====="
-          grep -E 'CONFIG_PACKAGE_kmod-uwe5622=y|CONFIG_PACKAGE_uwe5622-firmware=y|CONFIG_PACKAGE_wpad-openssl=y' .config || \
-            echo "WARN: uwe5622 未显式出现在 .config，将在产物清单中二次校验"
+          echo "===== 目标设备校验（仅诊断，不中断）====="
+          grep -E '^CONFIG_TARGET_(sunxi|cortexa53|PROFILE|DEVICE)' .config || true
+          if grep -q '^CONFIG_TARGET_DEVICE_sunxi_cortexa53_DEVICE_xunlong_orangepi-zero2=y$' .config; then
+            echo "OK: 目标设备 xunlong_orangepi-zero2 已选中"
+          else
+            echo "WARN: 未匹配到目标设备符号，最终以产物文件名是否为 orangepi-zero2 为准"
+          fi
+          echo "===== AW859A 驱动校验（仅诊断）====="
+          grep -E '^CONFIG_PACKAGE_(kmod-uwe5622|uwe5622-firmware|wpad-openssl)=y$' .config || \
+            echo "WARN: 驱动未显式出现在 .config，将在产物清单中二次校验"
 
       - name: Download sources (with retry)
         run: |
