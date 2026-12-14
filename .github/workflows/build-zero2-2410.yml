@@ -138,18 +138,23 @@ jobs:
 
       - name: Pre-apply kernel patches (early conflict detection)
         run: |
-          set -o pipefail
           cd openwrt
-          make target/linux/prepare -j1 V=s 2>&1 | tail -n 40
+          if make target/linux/prepare -j1 V=s > /tmp/prepare.log 2>&1; then
+            echo "OK: 内核补丁全部应用成功"
+            tail -n 8 /tmp/prepare.log
+          else
+            echo "===== 内核补丁应用失败，日志尾部 ====="
+            tail -n 60 /tmp/prepare.log
+            exit 1
+          fi
           echo "===== 设备树 WiFi 节点检查 ====="
-          dts=$(find build_dir/target-aarch64*/linux-*/arch/arm64/boot/dts/allwinner/ \
-                -name 'sun50i-h616-orangepi-zero2*.dts' 2>/dev/null | head -n 1)
+          dts=$(find build_dir -name 'sun50i-h616-orangepi-zero2*.dts' -print -quit 2>/dev/null || true)
           echo "dts=$dts"
           if [ -n "$dts" ]; then
             grep -n -E 'mmc1|sdio|wifi|uwe|aw859|sdio_pwrseq' "$dts" || \
               echo "WARN: 设备树中未见 WiFi 相关节点，请检查补丁是否生效"
           else
-            echo "WARN: 未找到设备树源文件"
+            echo "WARN: 未找到设备树源文件（不阻断编译，仅提示）"
           fi
 
       - name: Verify config (fatal)
@@ -184,6 +189,22 @@ jobs:
             exit 1
           fi
           echo "===== CONFIG_OK ====="
+
+      - name: Pre-build mac80211 with uwe5622 (early failure detection)
+        run: |
+          cd openwrt
+          if make package/kernel/mac80211/compile -j1 V=s > /tmp/mac80211.log 2>&1; then
+            echo "OK: mac80211 + uwe5622 驱动编译成功（补丁已适配 backports 版本）"
+            tail -n 8 /tmp/mac80211.log
+            echo "===== 驱动产物核对 ====="
+            find build_dir \( -name 'sprdwl_ng.ko' -o -name 'uwe5622_bsp_sdio.ko' \) -print 2>/dev/null | head -n 5 || true
+          else
+            echo "===== mac80211 / uwe5622 编译失败，日志尾部 ====="
+            tail -n 100 /tmp/mac80211.log
+            echo "===== 失败补丁定位 ====="
+            grep -nE 'patch|quilt|failed|hunk|reject' /tmp/mac80211.log | tail -n 40 || true
+            exit 1
+          fi
 
       - name: Build firmware
         run: |
