@@ -4,15 +4,21 @@ name: Build ImmortalWrt 24.10 + UWE5622 (Orange Pi Zero 2)
 #       + DeepAQ uwe5622 移植补丁（mac80211 驱动 + 设备树 + 固件）
 #       + openclash + samba4
 #
-# 关键设计：
-#   1. 不覆盖 mac80211/Makefile —— 该仓库自带的 Makefile 是 backports 6.12.6，
-#      24.10 现为 6.12.96，直接覆盖会导致版本回退与源码下载失败。
-#      改为最小注入：include unisoc.mk + 注册 PatchDir。
-#   2. 固件包复用补丁仓库的 armbian-firmware/Makefile（PKG_SOURCE_VERSION 已 pin，
-#      且 PKG_MIRROR_HASH 自洽），直接覆盖 24.10 同名 Makefile。
-#   3. 设备树补丁只取必需的两个：WiFi/SDIO 与 sunxi-info。
-#      LED 补丁与 24.10 已有的 103/432 号补丁冲突，故不采用。
-#   4. defconfig 后立即强校验驱动与目标软件包，缺失即中止（避免白跑整轮编译）。
+# v2 修订（针对 toolchain 关卡失败）：
+#   1. 单包编译前必须先 make tools/install，否则 package/libs/toolchain 会以普通
+#      依赖身份被编译并失败（Error 1 -> Error 2 的连锁）。
+#   2. 早停关卡由「编译 mac80211」降级为「只应用补丁（prepare）」：
+#      prepare 只需 host 工具，不触发内核与 toolchain 编译，十几分钟即可判定
+#      unisoc 补丁能否适配 backports 6.12.96，且不会产生额外浪费。
+#   3. 新增清理磁盘步骤：toolchain + openclash + ruby + samba4 体积大，
+#      免费 runner 的 14GB 空间存在耗尽风险。
+#   4. 失败时上传 build.log，便于直接定位补丁失败的具体文件与 hunk。
+#
+# 关键设计（沿用）：
+#   - 不覆盖 mac80211/Makefile：该仓库自带的是 backports 6.12.6，24.10 现为
+#     6.12.96，覆盖会造成版本回退与源码 hash 失配。改为最小注入三行。
+#   - 固件包复用补丁仓库的 armbian-firmware/Makefile（版本已 pin）。
+#   - 设备树补丁只取必需两个（WiFi/SDIO 与 sunxi-info），避开 LED 补丁冲突。
 
 on:
   workflow_dispatch:
@@ -28,6 +34,17 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          echo "===== 清理前 ====="
+          df -h /
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost \
+                      /usr/share/swift 2>/dev/null || true
+          sudo apt-get clean
+          echo "===== 清理后 ====="
+          df -h /
 
       - name: Install build dependencies
         run: |
@@ -190,20 +207,45 @@ jobs:
           fi
           echo "===== CONFIG_OK ====="
 
-      - name: Pre-build mac80211 with uwe5622 (early failure detection)
+      # 单包编译前必须安装 host 工具，否则 package/libs/toolchain 会以普通依赖
+      # 身份被编译并失败（上一轮 Error 1 -> Error 2 的根因）。
+      - name: Install host tools
         run: |
           cd openwrt
-          if make package/kernel/mac80211/compile -j1 V=s > /tmp/mac80211.log 2>&1; then
-            echo "OK: mac80211 + uwe5622 驱动编译成功（补丁已适配 backports 版本）"
-            tail -n 8 /tmp/mac80211.log
-            echo "===== 驱动产物核对 ====="
-            find build_dir \( -name 'sprdwl_ng.ko' -o -name 'uwe5622_bsp_sdio.ko' \) -print 2>/dev/null | head -n 5 || true
+          if make -j$(nproc) tools/install V=s > /tmp/tools.log 2>&1; then
+            echo "OK: host 工具安装完成"
+            tail -n 5 /tmp/tools.log
           else
-            echo "===== mac80211 / uwe5622 编译失败，日志尾部 ====="
-            tail -n 100 /tmp/mac80211.log
-            echo "===== 失败补丁定位 ====="
-            grep -nE 'patch|quilt|failed|hunk|reject' /tmp/mac80211.log | tail -n 40 || true
+            echo "===== host 工具安装失败，日志尾部 ====="
+            tail -n 80 /tmp/tools.log
             exit 1
+          fi
+
+      # 早停关卡：只应用补丁，不编译。补丁若要失败，此处十几分钟内即可暴露。
+      - name: Prepare mac80211 (apply uwe5622 patches)
+        run: |
+          cd openwrt
+          if make package/kernel/mac80211/prepare V=s > /tmp/mac80211-prepare.log 2>&1; then
+            echo "OK: uwe5622 补丁已成功应用到 mac80211 源码"
+          else
+            echo "===== 补丁应用失败，日志尾部 ====="
+            tail -n 120 /tmp/mac80211-prepare.log
+            echo "===== 失败补丁定位 ====="
+            grep -nE 'patch|quilt|hunk|reject|failed' /tmp/mac80211-prepare.log | tail -n 40 || true
+            exit 1
+          fi
+          echo "===== mac80211 源码目录 ====="
+          mac=$(find build_dir -maxdepth 4 -type d -name 'mac80211-*' -print -quit 2>/dev/null || true)
+          echo "mac80211_dir=$mac"
+          echo "===== unisoc 驱动源码是否已就位 ====="
+          if [ -n "$mac" ]; then
+            if [ -d "$mac/unisoc" ]; then
+              echo "OK: unisoc 驱动源码目录存在"
+              ls -1 "$mac/unisoc" | head -n 10
+            else
+              echo "WARN: 未找到 unisoc 源码目录，补丁可能未真正落地"
+              grep -nE 'Applying patch|unisoc' /tmp/mac80211-prepare.log | tail -n 20 || true
+            fi
           fi
 
       - name: Build firmware
@@ -234,6 +276,9 @@ jobs:
           else
             echo "FOUND=false" >> "$GITHUB_OUTPUT"
             echo "ERROR: 未找到 orangepi-zero2 卡刷镜像"
+            echo "===== 编译失败原因定位 ====="
+            grep -nE 'ERROR:|Error [0-9]|Patch failed|hunk|reject|failed to build' \
+                 openwrt/build.log 2>/dev/null | tail -n 40 || true
             echo "===== 构建日志尾部 ====="
             tail -n 60 openwrt/build.log 2>/dev/null || true
           fi
@@ -247,6 +292,7 @@ jobs:
           path: |
             openwrt/bin/targets/sunxi/cortexa53/*orangepi-zero2-*
             openwrt/bin/targets/sunxi/cortexa53/*.manifest
+            openwrt/build.log
 
       - name: Publish release
         if: always() && steps.artifacts.outputs.FOUND == 'true'
