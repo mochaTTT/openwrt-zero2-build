@@ -2,19 +2,19 @@ name: Build OpenWrt (ImmortalWrt) for Orange Pi Zero 2
 
 # 触发方式：
 #   1) 手动：Actions 页面 -> Run workflow
-#   2) push：把本文件与 openwrt-zero2.config 推送到仓库即自动编译
+#   2) push：把本文件与 openwrt-zero2-final.config 推送到仓库即自动编译
 #
-# 修复说明（相对 build-zero2.yml）：
-#   1) Verify 步骤改为纯诊断 + continue-on-error，不再因找不到 manifest 而中断
-#   2) Upload artifact 增加 if: always()，作为产物保存的最终保险
-#   3) Release 增加 update_existing: true，支持同日重复编译
+# v4 (final)，在 v3 基础上：
+#   1) 引用 openwrt-zero2-final.config（新增 Argon 主题，保留中文包）
+#   2) 校验加入中文包与 luci-theme-argon（仅告警）
+#   3) 保留驱动三件套强校验、Upload if: always()、Release tag -v4
 on:
   workflow_dispatch:
   push:
     branches: [ main, master ]
     paths:
       - '.github/workflows/build-zero2.yml'
-      - 'openwrt-zero2.config'
+      - 'openwrt-zero2*.config'
 
 permissions:
   contents: write
@@ -50,21 +50,45 @@ jobs:
 
       - name: Load config
         run: |
-          cp openwrt-zero2.config openwrt/.config
+          cp openwrt-zero2-final.config openwrt/.config
           cd openwrt
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           make defconfig
-          echo "===== 目标设备校验（仅诊断，不中断）====="
-          grep -E '^CONFIG_TARGET_(sunxi|cortexa53|PROFILE|DEVICE)' .config || true
-          if grep -q '^CONFIG_TARGET_DEVICE_sunxi_cortexa53_DEVICE_xunlong_orangepi-zero2=y$' .config; then
-            echo "OK: 目标设备 xunlong_orangepi-zero2 已选中"
-          else
-            echo "WARN: 未匹配到目标设备符号，最终以产物文件名是否为 orangepi-zero2 为准"
+          echo "===== 目标设备校验 ====="
+          grep -E '^CONFIG_TARGET_(sunxi|cortexa53|PROFILE)' .config || true
+          echo "===== 驱动三件套强校验（缺失即中止）====="
+          MISSING=0
+          for sym in CONFIG_PACKAGE_kmod-uwe5622=y CONFIG_PACKAGE_uwe5622-firmware=y CONFIG_PACKAGE_wpad-openssl=y; do
+            if grep -q "^${sym}$" .config; then
+              echo "OK: $sym"
+            else
+              echo "ERROR: 缺失 $sym —— 驱动未进入配置，中止编译"
+              MISSING=1
+            fi
+          done
+          if [ "$MISSING" -eq 1 ]; then
+            echo "请检查 openwrt-zero2-final.config 及 feeds 是否成功安装"
+            grep -E '^CONFIG_PACKAGE_(kmod-uwe5622|uwe5622-firmware|wpad-openssl)' .config || true
+            exit 1
           fi
-          echo "===== AW859A 驱动校验（仅诊断）====="
-          grep -E '^CONFIG_PACKAGE_(kmod-uwe5622|uwe5622-firmware|wpad-openssl)=y$' .config || \
-            echo "WARN: 驱动未显式出现在 .config，将在产物清单中二次校验"
+          echo "===== 中文包与主题校验（仅告警）====="
+          for sym in luci-i18n-base-zh-cn luci-theme-argon; do
+            if grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
+              echo "OK: $sym"
+            else
+              echo "WARN: $sym 未进入配置"
+            fi
+          done
+          echo "===== 常用程序校验（仅告警）====="
+          for sym in bash curl nano vim tmux screen htop tcpdump iperf3 rsync unzip mtr; do
+            if grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
+              echo "OK: $sym"
+            else
+              echo "WARN: $sym 未进入配置"
+            fi
+          done
+          echo "===== 配置校验完成 ====="
 
       - name: Download sources (with retry)
         run: |
@@ -80,25 +104,20 @@ jobs:
           cd openwrt
           make -j$(nproc) || make -j1 V=s
 
-      - name: Verify AW859A driver inside image (diagnostic only)
+      - name: Verify artifacts
         continue-on-error: true
         run: |
           cd openwrt
           echo "===== 镜像清单 ====="
           ls -lh bin/targets/sunxi/cortexa53/*orangepi-zero2*squashfs-sdcard.img.gz || true
-          echo "===== manifest 文件（列出全部，便于诊断）====="
-          find bin/targets/sunxi/cortexa53 -maxdepth 1 -name '*.manifest' -print || true
-          MANIFEST=$(find bin/targets/sunxi/cortexa53 -maxdepth 1 -name '*.manifest' -print -quit)
-          if [ -n "$MANIFEST" ]; then
-            echo "检查文件: $MANIFEST"
-            if grep -E 'kmod-uwe5622|uwe5622-firmware' "$MANIFEST"; then
-              echo "OK: UWE5622 驱动与固件已打进镜像"
-            else
-              echo "WARN: manifest 中未显式列出驱动包名，以 Load config 的 .config 校验为准"
-            fi
+          echo "===== 单设备确认：不应出现 zero2w 镜像 ====="
+          if ls bin/targets/sunxi/cortexa53/*orangepi-zero2w*.img.gz >/dev/null 2>&1; then
+            echo "WARN: 仍产出 zero2w 镜像，说明存在多设备 profile"
           else
-            echo "WARN: 未生成 manifest 文件，跳过文本校验；镜像已产出即视为构建成功"
+            echo "OK: 仅产出 zero2 镜像，单设备选择正确"
           fi
+          echo "===== 驱动包清单（ipk 佐证）====="
+          find bin/targets/sunxi/cortexa53/packages -iname '*uwe5622*.ipk' 2>/dev/null | head || true
 
       - name: Upload artifact
         if: always()
@@ -113,13 +132,15 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: zero2-${{ env.DATE }}
-          name: OpenWrt for Orange Pi Zero 2 (AW859A WiFi) ${{ env.DATE }}
+          tag_name: zero2-${{ env.DATE }}-v4
+          name: OpenWrt for Orange Pi Zero 2 (AW859A WiFi) ${{ env.DATE }} final
           update_existing: true
           body: |
             ImmortalWrt master (kernel 6.18), commit ${{ env.COMMIT }}
             Device: xunlong_orangepi-zero2 (Allwinner H616)
-            WiFi: AW859A / UWE5622 driver + firmware included (2.4G + 5G 11ac)
+            WiFi: AW859A / UWE5622 driver + firmware included (kmod-uwe5622, uwe5622-firmware, wpad-openssl)
+            UI: LuCI + 简体中文 (luci-i18n-base-zh-cn) + Argon theme (luci-theme-argon)
+            Tools: bash, nano, vim, tmux, screen, htop, curl, rsync, unzip, tcpdump, iperf3, mtr
             Flash: decompress squashfs-sdcard.img.gz and write to TF card with Etcher/Rufus
             Default: 192.168.1.1, user root, empty password
           files: |
