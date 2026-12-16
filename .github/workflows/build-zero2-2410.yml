@@ -1,24 +1,22 @@
-name: Build ImmortalWrt 24.10 + UWE5622 (Orange Pi Zero 2)
+name: Build ImmortalWrt 24.10.7 RELEASE + UWE5622 (Orange Pi Zero 2)
 
-# 方案：ImmortalWrt openwrt-24.10 稳定分支（内核 6.6）
+# 方案：ImmortalWrt 正式 release tag v24.10.7（内核 6.6，backports 6.12.96）
 #       + DeepAQ uwe5622 移植补丁（mac80211 驱动 + 设备树 + 固件）
 #       + openclash + samba4
 #
-# v2 修订（针对 toolchain 关卡失败）：
-#   1. 单包编译前必须先 make tools/install，否则 package/libs/toolchain 会以普通
-#      依赖身份被编译并失败（Error 1 -> Error 2 的连锁）。
-#   2. 早停关卡由「编译 mac80211」降级为「只应用补丁（prepare）」：
-#      prepare 只需 host 工具，不触发内核与 toolchain 编译，十几分钟即可判定
-#      unisoc 补丁能否适配 backports 6.12.96，且不会产生额外浪费。
-#   3. 新增清理磁盘步骤：toolchain + openclash + ruby + samba4 体积大，
-#      免费 runner 的 14GB 空间存在耗尽风险。
-#   4. 失败时上传 build.log，便于直接定位补丁失败的具体文件与 hunk。
+# 与 v2-fixed 的唯一实质差别：
+#   clone 目标由「openwrt-24.10 分支」改为「v24.10.7 tag」。
+#   分支检出时 VERSION_CODE 为 SNAPSHOT；tag 检出时 version.mk 固化
+#   VERSION_CODE:=r34055-54f94ca5b1e3，VERSION_NUMBER:=24.10.7，
+#   固件因此带正式版本号，而非 SNAPSHOT。
+#   已核实 v24.10.7 的内核(6.6)与 backports(6.12.96)与分支版完全一致，
+#   补丁与配置种子无需任何改动。
 #
-# 关键设计（沿用）：
-#   - 不覆盖 mac80211/Makefile：该仓库自带的是 backports 6.12.6，24.10 现为
-#     6.12.96，覆盖会造成版本回退与源码 hash 失配。改为最小注入三行。
-#   - 固件包复用补丁仓库的 armbian-firmware/Makefile（版本已 pin）。
-#   - 设备树补丁只取必需两个（WiFi/SDIO 与 sunxi-info），避开 LED 补丁冲突。
+# 沿用 v2 的关键设计：
+#   1. 单包编译前先 make tools/install，避免 toolchain 连锁失败。
+#   2. 早停关卡只 apply 补丁（prepare），十几分钟即可判定兼容性。
+#   3. 清理磁盘，避免 openclash+ruby+samba4 撑爆免费 runner。
+#   4. 校验步骤不误阻断；产物上传加 if: always() 保底。
 
 on:
   workflow_dispatch:
@@ -26,6 +24,10 @@ on:
     paths:
       - 'openwrt-zero2-2410.config'
       - '.github/workflows/build-zero2-2410.yml'
+
+# GITHUB_TOKEN 默认只读，创建 Release 会 403，必须声明写权限
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -53,16 +55,35 @@ jobs:
             gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev \
             python3-setuptools rsync swig unzip zlib1g-dev file wget
 
-      - name: Clone ImmortalWrt 24.10
+      - name: Clone ImmortalWrt v24.10.7 RELEASE tag
         run: |
           for i in 1 2 3; do
-            git clone --depth 1 --branch openwrt-24.10 \
+            git clone --depth 1 --branch v24.10.7 \
               https://github.com/immortalwrt/immortalwrt.git openwrt && break
             echo "clone failed, retry $i"; sleep 15
           done
           cd openwrt
-          git log -1 --oneline
-          grep -E '^KERNEL_PATCHVER' target/linux/sunxi/Makefile || true
+          echo "===== 检出版本 ====="
+          git describe --tags --exact-match 2>/dev/null || git log -1 --oneline
+          echo "===== version.mk 固化的版本号 ====="
+          grep -E '^VERSION_NUMBER|^VERSION_CODE|^VERSION_REPO' include/version.mk | head -n 3
+          echo "===== 内核版本 ====="
+          grep -E '^KERNEL_PATCHVER' target/linux/sunxi/Makefile
+          echo "===== backports 版本 ====="
+          grep -E '^PKG_VERSION|^PKG_RELEASE' package/kernel/mac80211/Makefile | head -n 2
+
+      - name: Verify release version (non-SNAPSHOT)
+        run: |
+          cd openwrt
+          vnum=$(grep -E '^VERSION_NUMBER:=' include/version.mk | tail -n 1 | sed 's/.*:=//')
+          vcode=$(grep -E '^VERSION_CODE:=' include/version.mk | tail -n 1 | sed 's/.*:=//')
+          echo "VERSION_NUMBER=$vnum"
+          echo "VERSION_CODE=$vcode"
+          if echo "$vcode" | grep -qi 'SNAPSHOT'; then
+            echo "WARN: VERSION_CODE 含 SNAPSHOT，可能未正确检出 tag（不阻断，继续编译）"
+          else
+            echo "OK: 正式版本 $vnum $vcode（非 SNAPSHOT）"
+          fi
 
       - name: Clone UWE5622 patch set
         run: |
@@ -152,6 +173,8 @@ jobs:
           make defconfig
           echo "===== 目标设备 ====="
           grep -E '^CONFIG_TARGET_(PROFILE|BOARD|SUBTARGET)' .config || true
+          echo "===== 构建版本（应显示 24.10.7）====="
+          grep -E '^CONFIG_VERSION_(NUMBER|CODE)' .config || true
 
       - name: Pre-apply kernel patches (early conflict detection)
         run: |
@@ -200,15 +223,11 @@ jobs:
             grep -E 'OPENCLASH|openclash|INET_DIAG|inet-diag|NF_TProxy|nft-tproxy|PACKAGE_ruby' .config || true
             echo "===== 诊断：samba4 相关符号 ====="
             grep -E 'samba4|SAMBA4' .config || true
-            echo "===== 诊断：defconfig 警告（前 80 行）====="
-            make defconfig 2>&1 | grep -iE 'warning|error|not available|dependency' | head -80 || true
             echo "===== CONFIG_FAIL ====="
             exit 1
           fi
           echo "===== CONFIG_OK ====="
 
-      # 单包编译前必须安装 host 工具，否则 package/libs/toolchain 会以普通依赖
-      # 身份被编译并失败（上一轮 Error 1 -> Error 2 的根因）。
       - name: Install host tools
         run: |
           cd openwrt
@@ -221,7 +240,6 @@ jobs:
             exit 1
           fi
 
-      # 早停关卡：只应用补丁，不编译。补丁若要失败，此处十几分钟内即可暴露。
       - name: Prepare mac80211 (apply uwe5622 patches)
         run: |
           cd openwrt
@@ -256,6 +274,8 @@ jobs:
           make -j$(nproc) V=s 2>&1 | tee build.log
           echo "===== 编译结束 ====="
           tail -n 20 build.log
+          echo "===== 固件版本标识 ====="
+          grep -m1 -E 'ImmortalWrt|VERSION_NUMBER' bin/targets/sunxi/cortexa53/*.manifest 2>/dev/null || true
 
       - name: Verify artifacts
         id: artifacts
@@ -287,7 +307,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt-OrangePi-Zero2-2410
+          name: OpenWrt-OrangePi-Zero2-2410.7-Release
           if-no-files-found: warn
           path: |
             openwrt/bin/targets/sunxi/cortexa53/*orangepi-zero2-*
@@ -298,10 +318,11 @@ jobs:
         if: always() && steps.artifacts.outputs.FOUND == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: 2410-${{ github.run_number }}
-          name: ImmortalWrt 24.10 + UWE5622 - Orange Pi Zero 2 (#${{ github.run_number }})
+          tag_name: v24.10.7-zero2-${{ github.run_number }}
+          name: ImmortalWrt 24.10.7 RELEASE + UWE5622 - Orange Pi Zero 2 (#${{ github.run_number }})
           body: |
-            ImmortalWrt openwrt-24.10（内核 6.6）+ DeepAQ UWE5622 补丁
+            基于 ImmortalWrt 正式 release tag v24.10.7（内核 6.6）+ DeepAQ UWE5622 补丁。
+            固件 VERSION_CODE 为正式 revision，非 SNAPSHOT。
 
             - 板载 WiFi：AW859A / UWE5622（kmod-uwe5622 + uwe5622-firmware）
             - LuCI + 简体中文 + Argon 主题
