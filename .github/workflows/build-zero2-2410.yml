@@ -1,23 +1,23 @@
-name: Build ImmortalWrt 24.10.7 PLUS (Argon 3.2.3 / aria2 / openlist / ttyd)
+name: Build ImmortalWrt 24.10.7 LITE (Argon 3.2.3 / Samba4)
 
 # 方案：ImmortalWrt 正式 release tag v24.10.7（内核 6.6，backports 6.12.96）
 #       + DeepAQ uwe5622 移植补丁（AW859A 板载 WiFi）
 #       + Argon 3.2.3（从 immortalwrt/luci master 覆盖 24.10 的 2.4.3）
-#       + aria2 / openlist / ttyd / openclash / samba4 / 常用工具
+#       + Samba4 / USB 存储 / 常用工具（已移除 openclash / aria2 / openlist / ttyd）
 #       + 99-zero2-network 首次启动网络初始化：
 #         有线 WAN(DHCP client, 允许管理连接) / 无线 LAN(192.168.100.x,
 #         SSID=ORANGEPi, 空密码)
 #
-# 与 build-zero2-2410-tag.yml 的差别：
-#   1. feeds update 后插入 Argon 3.2.3 覆盖步骤（+wget-any 适配为 +wget）
-#   2. 注入 files/etc/uci-defaults/99-zero2-network
-#   3. 使用 openwrt-zero2-2410-plus.config，rootfs 扩至 2048MB
+# 与 build-zero2-2410-plus.yml 的差别：
+#   1. 使用 openwrt-zero2-2410-lite.config，rootfs 1536MB，去掉四个重包
+#   2. 保留 Argon 3.2.3 覆盖与 99-zero2-network 网络注入
+#   3. 校验清单同步精简，编译耗时与镜像体积显著下降
 
 on:
   workflow_dispatch:
   push:
     paths:
-      - 'openwrt-zero2-2410-plus.config'
+      - 'openwrt-zero2-2410-lite.config'
       - '99-zero2-network'
       - '.github/workflows/build-zero2-2410.yml'
 
@@ -188,13 +188,9 @@ jobs:
           cd openwrt
           ./scripts/feeds install -a
           echo "===== 关键 feed 包存在性 ====="
-          for d in luci/applications/luci-app-openclash \
-                   luci/applications/luci-app-aria2 \
-                   luci/applications/luci-app-openlist \
-                   luci/applications/luci-app-ttyd \
-                   luci/themes/luci-theme-argon \
-                   packages/net/aria2 packages/net/openlist \
-                   packages/utils/ttyd packages/net/samba4; do
+          for d in luci/themes/luci-theme-argon \
+                   luci/applications/luci-app-samba4 \
+                   packages/net/samba4; do
             if [ -e "feeds/$d" ]; then echo "OK: $d"; else echo "WARN: MISSING $d"; fi
           done
 
@@ -214,7 +210,7 @@ jobs:
         run: |
           set -e
           cd openwrt
-          cp "$GITHUB_WORKSPACE/openwrt-zero2-2410-plus.config" .config
+          cp "$GITHUB_WORKSPACE/openwrt-zero2-2410-lite.config" .config
           make defconfig
           echo "===== 目标设备 ====="
           grep -E '^CONFIG_TARGET_(PROFILE|BOARD|SUBTARGET)' .config || true
@@ -257,7 +253,7 @@ jobs:
               fail=1
             fi
           done
-          for sym in luci-app-openclash luci-app-samba4 samba4-server; do
+          for sym in luci-app-samba4 samba4-server; do
             if grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
               echo "OK: $sym"
             else
@@ -265,17 +261,23 @@ jobs:
               fail=1
             fi
           done
-          echo "===== 新增软件校验（仅告警）====="
-          for sym in luci-theme-argon aria2 luci-app-aria2 openlist luci-app-openlist ttyd luci-app-ttyd; do
+          echo "===== 关键界面与工具校验（仅告警）====="
+          for sym in luci-theme-argon luci-i18n-base-zh-cn bash curl htop; do
             if grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
               echo "OK: $sym"
             else
               echo "WARN: $sym 未进入配置"
             fi
           done
+          echo "===== 确认已移除的包 ====="
+          for sym in luci-app-openclash aria2 luci-app-aria2 openlist luci-app-openlist ttyd luci-app-ttyd; do
+            if grep -q "^CONFIG_PACKAGE_${sym}=y$" .config; then
+              echo "WARN: $sym 仍在配置中（请检查 .config 是否被覆盖）"
+            else
+              echo "OK: $sym 已移除"
+            fi
+          done
           if [ "$fail" != "0" ]; then
-            echo "===== 诊断：openclash 相关符号 ====="
-            grep -E 'OPENCLASH|openclash|INET_DIAG|inet-diag|NF_TProxy|nft-tproxy|PACKAGE_ruby' .config || true
             echo "===== 诊断：samba4 相关符号 ====="
             grep -E 'samba4|SAMBA4' .config || true
             echo "===== CONFIG_FAIL ====="
@@ -362,7 +364,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: OpenWrt-OrangePi-Zero2-2410.7-PLUS
+          name: OpenWrt-OrangePi-Zero2-2410.7-LITE
           if-no-files-found: warn
           path: |
             openwrt/bin/targets/sunxi/cortexa53/*orangepi-zero2-*
@@ -373,15 +375,15 @@ jobs:
         if: always() && steps.artifacts.outputs.FOUND == 'true'
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v24.10.7-plus-${{ github.run_number }}
-          name: ImmortalWrt 24.10.7 PLUS (Argon 3.2.3) - Orange Pi Zero 2 (#${{ github.run_number }})
+          tag_name: v24.10.7-lite-${{ github.run_number }}
+          name: ImmortalWrt 24.10.7 LITE (Argon 3.2.3) - Orange Pi Zero 2 (#${{ github.run_number }})
           body: |
             基于 ImmortalWrt 正式 release tag v24.10.7（内核 6.6）+ DeepAQ UWE5622 补丁。
             固件 VERSION_CODE 为正式 revision，非 SNAPSHOT。
+            精简版：已移除 OpenClash / Aria2 / OpenList / ttyd，编译更快、镜像更小。
 
             - 板载 WiFi：AW859A / UWE5622（kmod-uwe5622 + uwe5622-firmware）
             - LuCI + 简体中文 + Argon 3.2.3 主题
-            - OpenClash / Aria2(AriaNg) / OpenList / ttyd Web 终端
             - Samba4 文件共享 + USB 存储支持
             - 常用工具：bash / tmux / screen / vim / nano / htop / curl / rsync /
               unzip / tcpdump / iperf3 / mtr
