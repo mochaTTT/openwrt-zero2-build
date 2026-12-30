@@ -1,0 +1,93 @@
+#!/bin/sh
+# 香橙派 Zero 2 首次启动网络初始化（ImmortalWrt 24.10.7）
+#
+# 有线口 = WAN：DHCP 客户端，允许管理连接（wan 区域 input=ACCEPT）
+# 无线网卡 = LAN：192.168.100.1/24，DHCP server 100-150
+#             SSID=ORANGEPi，开放网络（密码为空）
+#
+# 由编译期放入 /etc/uci-defaults/99-zero2-network，首次启动执行一次后自动删除。
+
+# 1) 探测有线物理网口（Linux 6.6 sunxi 通常为 end0，兼容 eth0）
+WAN_DEV=""
+for d in end0 eth0; do
+    [ -d "/sys/class/net/$d" ] && WAN_DEV="$d" && break
+done
+if [ -z "$WAN_DEV" ]; then
+    for d in /sys/class/net/*; do
+        n=${d##*/}
+        case "$n" in lo|wlan*|br-*|docker*|sit*|tun*|veth*) continue ;; esac
+        WAN_DEV="$n"
+        break
+    done
+fi
+[ -n "$WAN_DEV" ] || WAN_DEV="end0"
+
+# 2) 清理默认桥接，LAN 直接绑定 wlan0
+for s in $(uci -q show network | sed -n 's/^\(network\.[^.]*\)\.type=bridge$/\1/p'); do
+    uci -q delete "$s"
+done
+uci -q delete network.lan.ifname
+uci -q delete network.lan.ports
+uci -q delete network.lan.ip6assign
+uci set network.lan='interface'
+uci set network.lan.device='wlan0'
+uci set network.lan.proto='static'
+uci set network.lan.ipaddr='192.168.100.1'
+uci set network.lan.netmask='255.255.255.0'
+
+# 3) 有线口设为 WAN，DHCP 客户端
+uci -q delete network.wan6
+uci set network.wan='interface'
+uci set network.wan.device="$WAN_DEV"
+uci set network.wan.proto='dhcp'
+uci set network.wan.defaultroute='1'
+uci set network.wan.peerdns='1'
+
+# 4) DHCP：LAN 为 server，WAN 忽略
+uci -q delete dhcp.wan6
+uci set dhcp.lan='dhcp'
+uci set dhcp.lan.interface='lan'
+uci set dhcp.lan.start='100'
+uci set dhcp.lan.limit='150'
+uci set dhcp.lan.leasetime='12h'
+uci set dhcp.lan.dhcpv4='server'
+uci set dhcp.lan.ra='disabled'
+uci set dhcp.lan.dhcpv6='disabled'
+uci set dhcp.wan='dhcp'
+uci set dhcp.wan.interface='wan'
+uci set dhcp.wan.ignore='1'
+
+# 5) 防火墙：WAN 区域允许入站管理连接
+for s in $(uci -q show firewall | sed -n 's/^\(firewall\.@zone\[[0-9]*\]\)\.name=.*/\1/p'); do
+    name=$(uci -q get "$s.name")
+    if [ "$name" = "lan" ]; then
+        uci set "$s.network=lan"
+        uci set "$s.input=ACCEPT"
+    elif [ "$name" = "wan" ]; then
+        uci set "$s.network=wan"
+        uci set "$s.input=ACCEPT"
+    fi
+done
+
+# 6) 无线：radio0 启用，2.4G HT20，AP 模式，SSID=ORANGEPi，空密码
+[ -f /etc/config/wireless ] || wifi detect > /etc/config/wireless
+uci set wireless.radio0='wifi-device'
+uci set wireless.radio0.disabled='0'
+uci set wireless.radio0.country='CN'
+uci set wireless.radio0.channel='6'
+uci set wireless.radio0.htmode='HT20'
+[ -n "$(uci -q get wireless.radio1.type)" ] && uci set wireless.radio1.disabled='1'
+while uci -q delete wireless.@wifi-iface[0]; do :; done
+uci add wireless wifi-iface
+uci set wireless.@wifi-iface[-1].device='radio0'
+uci set wireless.@wifi-iface[-1].network='lan'
+uci set wireless.@wifi-iface[-1].mode='ap'
+uci set wireless.@wifi-iface[-1].ssid='ORANGEPi'
+uci set wireless.@wifi-iface[-1].encryption='none'
+
+uci commit network
+uci commit dhcp
+uci commit firewall
+uci commit wireless
+logger -t zero2-init "WAN=$WAN_DEV(dhcp, mgmt allowed); LAN=wlan0(192.168.100.1/24); SSID=ORANGEPi(open)"
+exit 0
